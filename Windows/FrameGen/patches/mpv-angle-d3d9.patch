@@ -1,0 +1,16 @@
+diff --git a/video/out/opengl/context_angle.c b/video/out/opengl/context_angle.c
+--- a/video/out/opengl/context_angle.c
++++ b/video/out/opengl/context_angle.c
+@@ -34,6 +34,12 @@
+ #include "context.h"
+ #include "utils.h"
+
++// Newer ANGLE headers dropped the D3D9 backend. Keep the old value so the
++// d3d9 fallback still compiles; ANGLE builds without it just refuse it.
++#ifndef EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE
++#define EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE 0x3207
++#endif
++
+ #ifndef EGL_D3D_TEXTURE_ANGLE
+ #define EGL_D3D_TEXTURE_ANGLE 0x33A3
+ #endif
