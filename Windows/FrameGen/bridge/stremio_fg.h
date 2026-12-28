@@ -53,7 +53,7 @@ enum sfg_colorspace {
 typedef struct sfg_create_info {
     int api_version;              // must be SFG_API_VERSION
     struct ID3D11Device *device;  // mpv's D3D11 device (multithread-protected)
-    const wchar_t *runtime_dir;   // folder holding nvngx_dlssg.dll
+    const wchar_t *runtime_dir;   // folder holding the NVIDIA runtime, plus options (below)
     int width, height;            // visible video size (decoder textures may be padded)
     int dxgi_format;              // DXGI_FORMAT_NV12 (103) or DXGI_FORMAT_P010 (104)
     int colorspace;               // enum sfg_colorspace
@@ -62,6 +62,24 @@ typedef struct sfg_create_info {
     sfg_log_fn log;               // optional
     void *log_user;
 } sfg_create_info;
+
+// runtime_dir may carry options after a '|', which no Windows path contains:
+//
+//   C:\dir                                    DLSS-G with scene cuts
+//   C:\dir|backend=vfg;quality=high           NVIDIA VFG; dir holds NVVideoEffects.dll
+//
+//   backend=dlss|vfg   quality=low|medium|high (vfg)   flow=0|1 (dlss, default 0)
+//   cut=0|1 (default 1)   antiflicker=0|1 (default 0)   edges=0|1 (default 0)
+//
+// flow=1 gives DLSS-G real motion vectors from NVIDIA's optical flow engine. The
+// 310.9 runtime was measured to ignore them (tests/fg_quality.cpp: same picture
+// with exact, reversed or 20x vectors), so it only costs time for now.
+//
+// The options travel in the path so that mpv's vf_dlssfg, which only passes it on,
+// needs no change, and so that changing one makes mpv rebuild the filter.
+//
+// Warnings that start with "fg reason: " say why sfg_create() failed, and
+// "fg slow: " that the GPU can't keep up; both are fit to show to the user.
 
 // Number of frames the runtime can output per real frame (2 = 2x), or 0 if
 // DLSS-G is unavailable. Reports a reason through info->log. Fills

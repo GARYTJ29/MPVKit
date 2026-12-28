@@ -10,6 +10,10 @@
 //   D3D11  Wait(fence); video processor: RGB outputs -> YUV    --+  only increase
 //          textures supplied by mpv
 //
+// The other backend, NVIDIA VFG, replaces the DLSS-G step with CUDA work on
+// shared copies of the frames. Around either one run the passes ported from
+// Veyra: optical flow for DLSS-G, scene-cut handling, anti-flicker, edge repair.
+//
 // Every wait is queued on the GPU; the CPU only waits when it reuses a D3D12
 // command allocator from two frames back. Real frames are never touched, only
 // the generated ones go through RGB and back.
@@ -38,7 +42,13 @@
 #include <string>
 #include <vector>
 
+#include "veyra/BorderGuard.h"
+#include "veyra/FgAntiFlicker.h"
 #include "veyra/dlssg.h"
+#include "veyra/flow.h"
+#include "veyra/log.h"
+#include "veyra/scenecut.h"
+#include "veyra/vfg.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -62,6 +72,46 @@ struct Logger {
             fn(user, level, msg.c_str());
     }
 };
+
+// What runtime_dir asks for, see stremio_fg.h.
+struct Options {
+    std::wstring dir;
+    bool vfg = false;
+    sfg::veyra_port::VfgBackend::Quality quality = sfg::veyra_port::VfgBackend::Medium;
+    bool flow = false;
+    bool sceneCut = true;
+    bool antiFlicker = false;
+    bool edgeRepair = false;
+};
+
+Options parse_options(const wchar_t* runtimeDir)
+{
+    using sfg::veyra_port::VfgBackend;
+    Options o;
+    const std::wstring all = runtimeDir ? runtimeDir : L"";
+    const size_t bar = all.find(L'|');
+    o.dir = all.substr(0, bar);
+    for (size_t at = bar; at != std::wstring::npos;) {
+        const size_t end = all.find(L';', at + 1);
+        const std::wstring item = all.substr(at + 1, end == std::wstring::npos ? end : end - at - 1);
+        const size_t eq = item.find(L'=');
+        const std::wstring key = item.substr(0, eq), value = eq == std::wstring::npos ? L"" : item.substr(eq + 1);
+        if (key == L"backend")
+            o.vfg = value == L"vfg";
+        else if (key == L"quality")
+            o.quality = value == L"low" ? VfgBackend::Low : value == L"high" ? VfgBackend::High : VfgBackend::Medium;
+        else if (key == L"flow")
+            o.flow = value == L"1";
+        else if (key == L"cut")
+            o.sceneCut = value != L"0";
+        else if (key == L"antiflicker")
+            o.antiFlicker = value == L"1";
+        else if (key == L"edges")
+            o.edgeRepair = value == L"1";
+        at = end;
+    }
+    return o;
+}
 
 std::string hr_str(HRESULT hr) { return std::format("0x{:08X}", unsigned(hr)); }
 
@@ -259,17 +309,23 @@ private:
     int w_ = 0, h_ = 0;
 };
 
-bool runtime_present(const sfg_create_info& info, const Logger& log)
+bool runtime_present(const Options& options, const Logger& log)
 {
-    if (!info.runtime_dir || !*info.runtime_dir) {
+    if (options.dir.empty()) {
         log(SFG_LOG_ERROR, "no runtime directory given");
         return false;
     }
+    if (options.vfg) {
+        if (sfg::veyra_port::VfgBackend::runtimePresent(options.dir))
+            return true;
+        log(SFG_LOG_WARN, "fg reason: NVIDIA's VFG files are missing");
+        return false;
+    }
     std::error_code ec;
-    const auto dll = std::filesystem::path(info.runtime_dir) / L"nvngx_dlssg.dll";
+    const auto dll = std::filesystem::path(options.dir) / L"nvngx_dlssg.dll";
     if (!std::filesystem::exists(dll, ec)) {
         log(SFG_LOG_WARN, std::format("nvngx_dlssg.dll not found in {}; frame generation disabled",
-                                      std::filesystem::path(info.runtime_dir).string()));
+                                      std::filesystem::path(options.dir).string()));
         return false;
     }
     return true;
@@ -345,10 +401,15 @@ std::shared_ptr<sfg::veyra::NgxCoreHost> acquire_core(ID3D12Device* d12, const s
 
 }  // namespace
 
+// Two real frames in flight, each with a list before and one after the work of
+// another engine (optical flow, CUDA).
+constexpr int kAllocators = 4;
+
 struct sfg_context {
     Logger log;
     sfg_create_info info{};
-    std::wstring runtimeDir;
+    std::wstring runtimeDir;  // as given, options included
+    Options options;
     ColorSpaces csp{};
     int multiplier = 1;
 
@@ -370,12 +431,12 @@ struct sfg_context {
     // D3D12
     ComPtr<ID3D12Device> d12;
     ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> alloc[2];
+    ComPtr<ID3D12CommandAllocator> alloc[kAllocators];
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence12;
     HANDLE fenceEvent = nullptr;
     uint64_t fenceValue = 0;
-    uint64_t allocFence[2] = {};
+    uint64_t allocFence[kAllocators] = {};
 
     // Shared textures: index [i] has a D3D12 resource and its D3D11 view.
     ComPtr<ID3D12Resource> real12[2], gen12[kMaxGenerated];
@@ -388,14 +449,39 @@ struct sfg_context {
     std::unique_ptr<sfg::veyra::DlssFgBackend> fg;
     NVSDK_NGX_Parameter* params = nullptr;
 
+    // Every pass below keeps pointers into the shared textures above.
+    veyra::log::Sink sink;
+    veyra::pipeline::StateTracker states;
+    veyra::pipeline::DescriptorStager stager;
+    std::unique_ptr<sfg::veyra_port::VfgBackend> vfg;
+    std::unique_ptr<sfg::veyra_port::FlowEstimator> flow;
+    std::unique_ptr<sfg::veyra_port::SceneCut> sceneCut;
+    std::unique_ptr<veyra::pipeline::FgAntiFlicker> antiFlicker;
+    std::unique_ptr<veyra::pipeline::BorderGuard> edges;
+
+    // How much of its time the GPU spends generating, from timestamps around
+    // each real frame's work (see noteLoad).
+    ComPtr<ID3D12QueryHeap> stamps;
+    ComPtr<ID3D12Resource> stampReadback;
+    bool stamped[2] = {};
+    uint64_t lastBegin = 0;
+    uint64_t busyTicks = 0, elapsedTicks = 0;
+    int measuredFrames = 0;
+    bool slowReported = false;
     uint64_t realFrames = 0;
     bool havePrevious = false;
     bool failed = false;
 
     ~sfg_context()
     {
+        const veyra::log::LogScope scope(sink);
         if (d12 && queue && fence12)
             waitIdle();
+        edges.reset();
+        antiFlicker.reset();
+        sceneCut.reset();
+        flow.reset();
+        vfg.reset();
         if (fg)
             fg->release();
         if (core && params)
@@ -419,7 +505,16 @@ struct sfg_context {
             return true;
         if (FAILED(fence12->SetEventOnCompletion(value, fenceEvent)))
             return false;
-        return WaitForSingleObject(fenceEvent, 5000) == WAIT_OBJECT_0;
+        // The queue may be waiting for CUDA. If that work faulted, healthy()
+        // releases the wait, so neither this queue nor mpv's D3D11 device hangs.
+        bool ok = true;
+        for (int i = 0; i < 20; ++i) {
+            if (WaitForSingleObject(fenceEvent, 250) == WAIT_OBJECT_0)
+                return ok;
+            if (vfg && !vfg->healthy())
+                ok = false;
+        }
+        return false;
     }
 
     bool waitIdle()
@@ -432,6 +527,14 @@ struct sfg_context {
     bool initShared();
     bool initVideoProcessors();
     bool initDlssg();
+    bool createDlssg();
+    bool createVfg();
+    bool initPasses();
+    bool initStamps();
+    void noteLoad(int slot);
+    void restartLoad();
+    bool evaluateDlssg(int parity, bool reset);
+    void finishGenerated(int parity);
     ComPtr<ID3D12Resource> makeShared(DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D>& view11);
     bool uploadConstant(ID3D12Resource* dst, DXGI_FORMAT fmt, const void* texel, uint32_t texelSize);
     bool beginList(int slot);
@@ -564,8 +667,11 @@ bool sfg_context::initShared()
         if (!(gen12[i] = makeShared(csp.rgbFormat, gen11[i])))
             return false;
 
-    // Video has no depth and we pass no motion: DLSS-G then relies on its own
-    // optical flow. Constant far depth (0.9) and zero motion, as Veyra uses.
+    if (options.vfg)
+        return true;  // works from the pictures alone
+
+    // Video has no depth: constant far depth (0.9), as Veyra uses. The zero
+    // motion is for resets and for when the optical flow engine is unavailable.
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -684,25 +790,113 @@ bool sfg_context::submitList(int slot)
 
 bool sfg_context::initDlssg()
 {
-    core = acquire_core(d12.Get(), runtimeDir, logFn());
+    core = acquire_core(d12.Get(), options.dir, logFn());
     if (!core)
         return false;
     fg = std::make_unique<sfg::veyra::DlssFgBackend>(logFn());
     sfg::veyra::DlssFgBackend::Capability caps;
     if (!fg->queryCapability(caps)) {
         if (caps.hagsMode == 1)
-            log(SFG_LOG_ERROR, "DLSS-G needs Hardware-accelerated GPU scheduling (Windows Settings > Display > Graphics)");
+            log(SFG_LOG_WARN, "fg reason: DLSS needs Hardware-accelerated GPU scheduling (Windows Settings > Display > Graphics)");
         else if (caps.needsUpdatedDriver)
-            log(SFG_LOG_ERROR, std::format("DLSS-G needs a newer NVIDIA driver ({}.{}+)", caps.minDriverMajor,
+            log(SFG_LOG_WARN, std::format("fg reason: DLSS needs a newer NVIDIA driver ({}.{}+)", caps.minDriverMajor,
                                            caps.minDriverMinor));
         else
-            log(SFG_LOG_ERROR, "DLSS-G not available on this GPU (RTX 40 series or newer required)");
+            log(SFG_LOG_WARN, "fg reason: DLSS frame generation needs an RTX 40 or 50 series GPU");
         return false;
     }
     const int maxMul = int(std::min<uint32_t>(caps.multiFrameCountMax, kMaxGenerated)) + 1;
     multiplier = std::clamp(info.multiplier, 2, std::max(2, maxMul));
     if (multiplier < info.multiplier)
         log(SFG_LOG_WARN, std::format("{}x requested, this GPU supports up to {}x", info.multiplier, maxMul));
+    return true;
+}
+
+bool sfg_context::createDlssg()
+{
+    sfg::veyra::DlssFgBackend::CreateDesc fd{uint32_t(info.width), uint32_t(info.height), uint32_t(csp.rgbFormat)};
+    params = core->allocateParameters();
+    if (!params || !beginList(0))
+        return false;
+    if (!fg->create(list.Get(), params, fd)) {
+        list->Close();
+        return false;
+    }
+    if (!submitList(0) || !waitIdle())
+        return false;
+    // Veyra found the runtime must also evaluate once before any D3D12
+    // descriptor views exist, and initPasses() creates some.
+    if (!beginList(0))
+        return false;
+    const bool ok = evaluateDlssg(0, true);
+    states.queueTransition(list.Get(), real12[0].Get(), D3D12_RESOURCE_STATE_COMMON);
+    for (int i = 0; i < multiplier - 1; ++i)
+        states.queueTransition(list.Get(), gen12[i].Get(), D3D12_RESOURCE_STATE_COMMON);
+    states.flushBarriers(list.Get());
+    return submitList(0) && waitIdle() && ok;
+}
+
+bool sfg_context::createVfg()
+{
+    vfg = std::make_unique<sfg::veyra_port::VfgBackend>();
+    if (vfg->initialize(d12.Get(), options.dir, uint32_t(info.width), uint32_t(info.height), csp.rgbFormat, multiplier,
+                        options.quality))
+        return true;
+    log(SFG_LOG_WARN, "fg reason: " + vfg->reason());
+    return false;
+}
+
+// The optional passes. Each improves the picture but none is needed, so one
+// that can't start is left out.
+bool sfg_context::initPasses()
+{
+    if (!stager.initialize(d12.Get(), 256))
+        return false;
+    if (!initStamps())
+        stamps.Reset();
+    ID3D12Resource* const real[2] = {real12[0].Get(), real12[1].Get()};
+    const uint32_t w = uint32_t(info.width), h = uint32_t(info.height);
+    if (!options.vfg && options.flow) {
+        flow = std::make_unique<sfg::veyra_port::FlowEstimator>();
+        if (!flow->initialize(d12.Get(), fence12.Get(), w, h, real, stager)) {
+            log(SFG_LOG_WARN, "optical flow unavailable; DLSS-G runs on its own motion estimate");
+            flow.reset();
+        }
+    }
+    if (options.sceneCut) {
+        sceneCut = std::make_unique<sfg::veyra_port::SceneCut>();
+        if (!sceneCut->initialize(d12.Get(), csp.hdr, real, stager)) {
+            log(SFG_LOG_WARN, "scene cut detection unavailable");
+            sceneCut.reset();
+        }
+    }
+    // Veyra's passes number their outputs parity + 2 * (sub - 1); ours are not
+    // doubled per parity.
+    const unsigned slots = 2 * unsigned(multiplier - 1);
+    std::vector<ID3D12Resource*> generated(slots);
+    for (unsigned i = 0; i < slots; ++i)
+        generated[i] = gen12[i / 2].Get();
+    ID3D12Resource* const noFlags[2] = {nullptr, nullptr};
+    const unsigned mode = csp.hdr ? 2 : 0;
+    const char* backend = options.vfg ? "vfg" : "dlss";
+    if (options.edgeRepair) {
+        edges = std::make_unique<veyra::pipeline::BorderGuard>();
+        if (edges->initialize(d12.Get(), csp.rgbFormat, w, h, w, h, mode, slots, backend, false, nullptr, true)) {
+            edges->createViews(d12.Get(), stager, nullptr, nullptr, real, generated.data(), noFlags);
+        } else {
+            log(SFG_LOG_WARN, "edge repair unavailable");
+            edges.reset();
+        }
+    }
+    if (options.antiFlicker) {
+        antiFlicker = std::make_unique<veyra::pipeline::FgAntiFlicker>();
+        if (antiFlicker->initialize(d12.Get(), csp.rgbFormat, w, h, mode, slots, backend)) {
+            antiFlicker->createViews(d12.Get(), stager, real, generated.data(), noFlags);
+        } else {
+            log(SFG_LOG_WARN, "anti-flicker unavailable");
+            antiFlicker.reset();
+        }
+    }
     return true;
 }
 
@@ -714,11 +908,15 @@ sfg_context* create_context(const sfg_create_info* info)
         log(SFG_LOG_ERROR, "invalid create arguments");
         return nullptr;
     }
-    if (!runtime_present(*info, log))
+    const Options options = parse_options(info->runtime_dir);
+    if (!runtime_present(options, log))
         return nullptr;
 
     auto c = std::make_unique<sfg_context>();
     c->log = log;
+    c->sink = c->logFn();
+    const veyra::log::LogScope scope(c->sink);
+    c->options = options;
     c->info = *info;
     c->runtimeDir = info->runtime_dir;
     c->info.runtime_dir = c->runtimeDir.c_str();
@@ -737,31 +935,23 @@ sfg_context* create_context(const sfg_create_info* info)
         return nullptr;
     }
 
-    if (!c->initD3D12() || !c->initDlssg())
+    if (!c->initD3D12())
         return nullptr;
-
-    // Veyra found the runtime must create (and first evaluate) before any
-    // D3D12 descriptor views exist. This bridge creates no views at all, and
-    // the first sfg_push() evaluates with reset set, which is the warm-up.
-    if (!c->initShared())
+    c->multiplier = std::clamp(info->multiplier, 2, kMaxGenerated + 1);
+    if (!options.vfg && !c->initDlssg())
         return nullptr;
-    sfg::veyra::DlssFgBackend::CreateDesc fd{uint32_t(info->width), uint32_t(info->height),
-                                             uint32_t(c->csp.rgbFormat)};
-    c->params = c->core->allocateParameters();
-    if (!c->params || !c->beginList(0))
+    if (!c->initShared() || !(options.vfg ? c->createVfg() : c->createDlssg()))
         return nullptr;
-    if (!c->fg->create(c->list.Get(), c->params, fd)) {
-        c->list->Close();
-        return nullptr;
-    }
-    if (!c->submitList(0) || !c->waitIdle())
+    if (!c->initPasses())
         return nullptr;
 
     if (!c->initVideoProcessors())
         return nullptr;
 
-    log(SFG_LOG_INFO, std::format("DLSS-G ready {}x{} {} {}x", info->width, info->height,
-                                  c->csp.hdr ? "HDR10" : "SDR", c->multiplier));
+    log(SFG_LOG_INFO, std::format("{} ready {}x{} {} {}x{}{}{}{}", options.vfg ? "VFG" : "DLSS-G", info->width,
+                                  info->height, c->csp.hdr ? "HDR10" : "SDR", c->multiplier,
+                                  c->flow ? ", optical flow" : "", c->sceneCut ? ", scene cuts" : "",
+                                  c->antiFlicker ? ", anti-flicker" : "", c->edges ? ", edge repair" : ""));
     return c.release();
 }
 
@@ -775,6 +965,113 @@ bool sfg_context::blt(ID3D11VideoProcessor* vp, ID3D11VideoProcessorInputView* i
     if (FAILED(hr))
         log(SFG_LOG_ERROR, std::format("VideoProcessorBlt failed {}", hr_str(hr)));
     return SUCCEEDED(hr);
+}
+
+bool sfg_context::evaluateDlssg(int parity, bool reset)
+{
+    ID3D12Resource* const motion = flow && !reset ? flow->motion() : mvecs.Get();
+    states.queueTransition(list.Get(), real12[parity].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    for (int i = 0; i < multiplier - 1; ++i)
+        states.queueTransition(list.Get(), gen12[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    states.flushBarriers(list.Get());
+
+    sfg::veyra::DlssFgBackend::EvalDesc ed{};
+    ed.backbuffer = real12[parity].Get();
+    ed.depth = depth.Get();
+    ed.mvecs = motion;
+    ed.reset = reset;
+    ed.hdr = csp.hdr;
+    ed.frameId = realFrames;
+    // Our vectors are current -> previous in pixels. DLSS-G wants them
+    // normalized and reversed.
+    ed.mvecScaleX = motion == mvecs.Get() ? 1.0f : -1.0f / float(info.width);
+    ed.mvecScaleY = motion == mvecs.Get() ? 1.0f : -1.0f / float(info.height);
+    ed.multiFrameCount = uint32_t(multiplier - 1);
+    for (int sub = 1; sub < multiplier; ++sub) {
+        ed.multiFrameIndex = uint32_t(sub);
+        ed.outputInterpolated = gen12[sub - 1].Get();
+        if (!fg->evaluate(list.Get(), params, ed))
+            return false;
+        states.uavBarrier(list.Get(), ed.outputInterpolated);
+    }
+    return true;
+}
+
+// Repairs on the generated frames. The cut comes last: it replaces them.
+void sfg_context::finishGenerated(int parity)
+{
+    for (int sub = 1; sub < multiplier; ++sub) {
+        ID3D12Resource* const frame = gen12[sub - 1].Get();
+        const unsigned index = unsigned(parity + 2 * (sub - 1));
+        const float t = float(sub) / float(multiplier);
+        if (edges)
+            edges->compose(list.Get(), states, index, frame, unsigned(parity), t, nullptr, 0, nullptr, fence12.Get());
+        if (antiFlicker)
+            antiFlicker->compose(list.Get(), states, index, frame, unsigned(parity), t);
+        if (sceneCut)
+            sceneCut->compose(list.Get(), states, frame, unsigned(parity));
+    }
+}
+
+bool sfg_context::initStamps()
+{
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 4 * sizeof(uint64_t);
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return SUCCEEDED(d12->CreateQueryHeap(&qd, IID_PPV_ARGS(&stamps))) &&
+           SUCCEEDED(d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&stampReadback)));
+}
+
+void sfg_context::restartLoad()
+{
+    stamped[0] = stamped[1] = false;
+    lastBegin = busyTicks = elapsedTicks = 0;
+    measuredFrames = 0;
+}
+
+// Says once when the GPU can't keep up. While it can, it finishes a frame and
+// waits for the next; when it can't, generating fills nearly all the time from
+// one real frame to the next. Averaged over 48 frames, two seconds of film.
+// `slot` was last used two frames ago, and beginList() has waited for that work.
+void sfg_context::noteLoad(int slot)
+{
+    if (!stamps)
+        return;
+    if (stamped[slot]) {
+        const D3D12_RANGE range{SIZE_T(slot) * 16, SIZE_T(slot) * 16 + 16};
+        const D3D12_RANGE nothing{};
+        uint8_t* data = nullptr;
+        if (SUCCEEDED(stampReadback->Map(0, &range, reinterpret_cast<void**>(&data)))) {
+            uint64_t t[2];
+            std::memcpy(t, data + slot * 16, sizeof(t));
+            stampReadback->Unmap(0, &nothing);
+            if (lastBegin && t[0] > lastBegin && t[1] > t[0]) {
+                busyTicks += t[1] - t[0];
+                elapsedTicks += t[0] - lastBegin;
+                ++measuredFrames;
+            }
+            lastBegin = t[0];
+        }
+    } else {
+        lastBegin = 0;  // a reset: the gap before it says nothing
+    }
+    list->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+    if (measuredFrames < 48)
+        return;
+    const double load = double(busyTicks) / double(elapsedTicks);
+    busyTicks = elapsedTicks = 0;
+    measuredFrames = 0;
+    log(SFG_LOG_DEBUG, std::format("GPU busy generating {:.0f}% of the time", load * 100));
+    if (load < 0.85 || slowReported)
+        return;
+    slowReported = true;
+    log(SFG_LOG_WARN, "fg slow: the GPU can't keep up at this setting");
 }
 
 int sfg_context::push(ID3D11Texture2D* tex, int slice, bool reset, ID3D11Texture2D* const* out, int nout)
@@ -798,50 +1095,76 @@ int sfg_context::push(ID3D11Texture2D* tex, int slice, bool reset, ID3D11Texture
     ctx4->Signal(fence11.Get(), rgbReady);
     ctx->Flush();  // D3D12 waits on this signal; don't let it sit in the D3D11 queue
 
-    // 2. DLSS-G (D3D12).
+    // 2. Frame generation (D3D12). real12[slot] is this frame, the other one
+    // the frame before it.
     if (FAILED(queue->Wait(fence12.Get(), rgbReady)) || !beginList(slot))
         return -1;
+    noteLoad(slot);
     const bool generate = havePrevious && !reset;
-    D3D12_RESOURCE_BARRIER b[1 + kMaxGenerated]{};
-    b[0].Transition = {real12[slot].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    for (int i = 0; i < generated; ++i)
-        b[1 + i].Transition = {gen12[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-    list->ResourceBarrier(UINT(1 + generated), b);
+    ID3D12GraphicsCommandList* l = list.Get();
+    if (sceneCut && generate)
+        sceneCut->record(l, states, unsigned(slot));
+    if (antiFlicker)
+        antiFlicker->recordReal(l, states, unsigned(slot), !generate);
+    if (edges)
+        edges->recordFastFlow(l, states, unsigned(slot), !generate);
+    if (flow)
+        flow->recordInput(l, states, unsigned(slot));
+    if (vfg) {
+        states.transition(l, real12[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        vfg->recordCapture(l, real12[slot].Get(), unsigned(slot));
+    }
 
     ++realFrames;
-    sfg::veyra::DlssFgBackend::EvalDesc ed{};
-    ed.backbuffer = real12[slot].Get();
-    ed.depth = depth.Get();
-    ed.mvecs = mvecs.Get();
-    ed.reset = !generate;
-    ed.hdr = csp.hdr;
-    ed.frameId = realFrames;
-    ed.mvecScaleX = 1.0f;
-    ed.mvecScaleY = 1.0f;
-    ed.multiFrameCount = uint32_t(generated);
-    bool ok = true;
-    // On a reset the history is rebuilt and the outputs discarded, matching
-    // Veyra's graph: every sub-frame is still evaluated so the runtime's
-    // per-pair state stays consistent.
-    for (int sub = 1; sub <= generated && ok; ++sub) {
-        ed.multiFrameIndex = uint32_t(sub);
-        ed.outputInterpolated = gen12[sub - 1].Get();
-        ok = fg->evaluate(list.Get(), params, ed);
-        D3D12_RESOURCE_BARRIER u{};
-        u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        u.UAV.pResource = ed.outputInterpolated;
-        list->ResourceBarrier(1, &u);
+    // The flow engine and CUDA work between two lists of this queue. Both
+    // want the frame's list submitted first; every wait stays on the GPU.
+    if (generate && (vfg || flow)) {
+        states.queueTransition(l, real12[slot].Get(), D3D12_RESOURCE_STATE_COMMON);
+        states.flushBarriers(l);
+        if (!submitList(slot))
+            return -1;
+        if (vfg && !vfg->generate(queue.Get(), unsigned(slot)))
+            return -1;
+        if (flow && !flow->execute(queue.Get(), allocFence[slot], unsigned(slot)))
+            return -1;
+        if (!beginList(slot + 2))
+            return -1;
     }
-    for (int i = 0; i < 1 + generated; ++i)
-        std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
-    list->ResourceBarrier(UINT(1 + generated), b);
-    if (!submitList(slot) || !ok)
+    bool ok = true;
+    if (vfg) {
+        for (int sub = 1; generate && sub <= generated; ++sub) {
+            states.transition(l, gen12[sub - 1].Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            vfg->recordOutput(l, gen12[sub - 1].Get(), sub);
+        }
+    } else {
+        if (flow && generate)
+            flow->recordMotion(l, states, unsigned(slot));
+        // On a reset the history is rebuilt and the outputs discarded, matching
+        // Veyra's graph: every sub-frame is still evaluated so the runtime's
+        // per-pair state stays consistent.
+        ok = evaluateDlssg(slot, !generate);
+    }
+    if (ok && generate)
+        finishGenerated(slot);
+    // Shared textures change hands in COMMON.
+    for (auto& r : real12)
+        states.queueTransition(l, r.Get(), D3D12_RESOURCE_STATE_COMMON);
+    for (int i = 0; i < generated; ++i)
+        states.queueTransition(l, gen12[i].Get(), D3D12_RESOURCE_STATE_COMMON);
+    states.flushBarriers(l);
+    const int last = generate && (vfg || flow) ? slot + 2 : slot;
+    if (stamps) {
+        l->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+        l->ResolveQueryData(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, stampReadback.Get(), slot * 16);
+        stamped[slot] = generate;
+    }
+    if (!submitList(last) || !ok)
         return -1;
+    if (edges)
+        edges->submitted(allocFence[last]);
 
     // 3. Generated RGB -> mpv's YUV textures (D3D11, after D3D12 finished).
-    ctx4->Wait(fence11.Get(), allocFence[slot]);
+    ctx4->Wait(fence11.Get(), allocFence[last]);
     havePrevious = true;
     if (!generate)
         return 0;
@@ -894,14 +1217,17 @@ SFG_EXPORT int sfg_probe(const sfg_create_info* info, int* max_multiplier)
     if (max_multiplier)
         *max_multiplier = 0;
     Logger log{info ? info->log : nullptr, info ? info->log_user : nullptr};
-    if (!info || info->api_version != SFG_API_VERSION || !info->device || !runtime_present(*info, log))
+    if (!info || info->api_version != SFG_API_VERSION || !info->device)
+        return 0;
+    const Options options = parse_options(info->runtime_dir);
+    if (options.vfg || !runtime_present(options, log))
         return 0;
     ComPtr<ID3D12Device> d12 = create_d3d12_on_same_adapter(info->device, log);
     if (!d12)
         return 0;
     sfg::veyra::LogFn fn = [log](int level, const std::string& m) { log(level, m); };
     // Shared: a private core here would shut NGX down under any live session.
-    const std::shared_ptr<sfg::veyra::NgxCoreHost> core = acquire_core(d12.Get(), info->runtime_dir, fn);
+    const std::shared_ptr<sfg::veyra::NgxCoreHost> core = acquire_core(d12.Get(), options.dir, fn);
     if (!core)
         return 0;
     sfg::veyra::DlssFgBackend fg(fn);
@@ -925,7 +1251,9 @@ SFG_EXPORT sfg_context* sfg_create(const sfg_create_info* info)
             c->info.log = info->log;
             c->info.log_user = info->log_user;
             c->havePrevious = false;
-            c->log(SFG_LOG_INFO, "DLSS-G session reused");
+            c->restartLoad();
+            c->slowReported = false;
+            c->log(SFG_LOG_INFO, "session reused");
             return c;
         }
     }
@@ -939,6 +1267,7 @@ SFG_EXPORT int sfg_push(sfg_context* ctx, ID3D11Texture2D* texture, int array_sl
 {
     if (!ctx || ctx->failed || !texture)
         return -1;
+    const veyra::log::LogScope scope(ctx->sink);
     const int r = ctx->push(texture, array_slice, reset != 0, out, nout);
     if (r < 0)
         ctx->failed = true;

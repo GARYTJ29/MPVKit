@@ -5,8 +5,9 @@
 // slice), and checks each generated frame: the square must sit between the
 // two real frames around it, at sub/multiplier of the way.
 //
-// usage: stremio_fg_smoke <dir with nvngx_dlssg.dll> [multiplier=2] [frames=24] [hdr]
+// usage: stremio_fg_smoke <runtime_dir as in stremio_fg.h> [multiplier=2] [frames=24] [hdr|sdr] [other runtime_dir]
 //   hdr: P010 BT.2020 PQ frames (HDR10) instead of NV12 BT.709
+//   other: the session used before this one, to test switching between backends
 // exit code 0 = pass.
 
 #include "stremio_fg.h"
@@ -152,7 +153,7 @@ void static_error(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* 
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) {
-        std::printf("usage: stremio_fg_smoke <runtime dir> [multiplier] [frames]\n");
+        std::printf("usage: stremio_fg_smoke <runtime dir> [multiplier] [frames] [hdr|sdr] [other runtime_dir]\n");
         return 2;
     }
     const int multiplier = argc > 2 ? _wtoi(argv[2]) : 2;
@@ -186,7 +187,8 @@ int wmain(int argc, wchar_t** argv)
     int maxMul = 0;
     const int probe = sfg_probe(&ci, &maxMul);
     std::printf("probe: %d (max %dx)\n", probe, maxMul);
-    if (!probe)
+    // The probe answers for DLSS-G only.
+    if (!probe && !std::wcsstr(argv[1], L"backend=vfg"))
         return 1;
 
     // Replay what switching files does in mpv: the previous file's session
@@ -196,8 +198,12 @@ int wmain(int argc, wchar_t** argv)
     // first evaluate failed with FAIL_NotInitialized.
     {
         sfg_create_info prev = ci;
-        prev.width = W / 2;
-        prev.height = H / 2;
+        if (argc > 5) {
+            prev.runtime_dir = argv[5];
+        } else {
+            prev.width = W / 2;
+            prev.height = H / 2;
+        }
         sfg_context* a = sfg_create(&prev);
         sfg_context* b = a ? sfg_create(&ci) : nullptr;
         if (!a || !b) {
